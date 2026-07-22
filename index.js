@@ -33,6 +33,7 @@
 const blessed = require('blessed');
 const fs = require('fs');
 const path = require('path');
+const readline = require('readline');
 const { spawn, execSync } = require('child_process');
 const os = require('os');
 
@@ -363,6 +364,150 @@ function extractUserText(d) {
   return text;
 }
 
+function normalizeSearchableUserInput(text) {
+  if (typeof text !== 'string') return '';
+  let normalized = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, ' ').trim();
+  if (!normalized) return '';
+  if (/^<(?:task-notification|local-command-caveat|local-command-stdout)>/i.test(normalized)) return '';
+
+  if (/<command-message>/i.test(normalized)) {
+    const commandName = normalized.match(/<command-name>([\s\S]*?)<\/command-name>/i)?.[1] || '';
+    const commandArgs = normalized.match(/<command-args>([\s\S]*?)<\/command-args>/i)?.[1] || '';
+    normalized = normalized
+      .replace(/<command-message>[\s\S]*?<\/command-message>/gi, ' ')
+      .replace(/<command-name>[\s\S]*?<\/command-name>/gi, ' ')
+      .replace(/<command-args>[\s\S]*?<\/command-args>/gi, ' ')
+      .trim();
+    return [commandName, commandArgs, normalized].filter(Boolean).join(' ').trim();
+  }
+
+  return normalized;
+}
+
+function extractSearchableUserText(entry) {
+  if (entry.type !== 'user' || entry.isMeta || entry.isSidechain) return '';
+  const content = entry.message && entry.message.content;
+  if (typeof content === 'string') return normalizeSearchableUserInput(content);
+  if (!Array.isArray(content) || content.some(part => part && part.type === 'tool_result')) return '';
+  return normalizeSearchableUserInput(content
+    .filter(part => part && part.type === 'text' && typeof part.text === 'string')
+    .map(part => part.text)
+    .join('\n'));
+}
+
+function extractAssistantSearchEntry(entry) {
+  if (entry.type !== 'assistant' || entry.isSidechain) return { text: '', hasToolUse: false };
+  const content = entry.message && entry.message.content;
+  if (!Array.isArray(content)) return { text: '', hasToolUse: false };
+  const text = content
+    .filter(part => part && part.type === 'text' && typeof part.text === 'string')
+    .map(part => part.text.trim())
+    .filter(Boolean)
+    .join('\n');
+  return { text, hasToolUse: content.some(part => part && part.type === 'tool_use') };
+}
+
+function isSearchRelevantLine(line) {
+  const head = line.substring(0, 4096);
+  return /"type"\s*:\s*"(?:user|assistant)"/.test(head);
+}
+
+async function buildSessionSearchText(session, options = {}) {
+  const userInputs = new Set();
+  const finalAnswers = new Set();
+  let turnHasUserInput = false;
+  let finalCandidate = '';
+  let legacyCandidate = '';
+
+  function commitTurn() {
+    const answer = finalCandidate || legacyCandidate;
+    if (turnHasUserInput && answer) finalAnswers.add(answer);
+    finalCandidate = '';
+    legacyCandidate = '';
+  }
+
+  const input = fs.createReadStream(session.filePath, { encoding: 'utf-8' });
+  // Claude tool results can also be a large single JSONL record. As with the
+  // Codex indexer, local records are assumed to fit in memory so relevant user
+  // and final-answer messages can be retained without arbitrary truncation.
+  const lines = readline.createInterface({ input, crlfDelay: Infinity });
+
+  for await (const line of lines) {
+    if (options.isCancelled && options.isCancelled()) {
+      lines.close();
+      input.destroy();
+      return null;
+    }
+    if (!isSearchRelevantLine(line)) continue;
+
+    let entry;
+    try { entry = JSON.parse(line); } catch (_) { continue; }
+
+    const userText = extractSearchableUserText(entry);
+    if (userText) {
+      commitTurn();
+      userInputs.add(userText);
+      turnHasUserInput = true;
+      continue;
+    }
+
+    if (entry.type !== 'assistant' || !turnHasUserInput) continue;
+    const { text, hasToolUse } = extractAssistantSearchEntry(entry);
+    const stopReason = entry.message && entry.message.stop_reason;
+    if (hasToolUse || stopReason === 'tool_use') {
+      legacyCandidate = '';
+      continue;
+    }
+    if (!text) continue;
+    if (stopReason) {
+      finalCandidate = text;
+      legacyCandidate = '';
+    } else {
+      // Older Claude transcripts omit stop_reason. A pure-text response is a
+      // final-answer candidate unless a later tool call proves it was interim.
+      legacyCandidate = text;
+    }
+  }
+
+  commitTurn();
+  return [...userInputs, ...finalAnswers].join('\n').toLowerCase();
+}
+
+function indexSessionsInBackground(sessions, options = {}) {
+  const schedule = options.schedule || setImmediate;
+  const onSessionIndexed = options.onSessionIndexed || (() => {});
+  const onComplete = options.onComplete || (() => {});
+  let nextIndex = 0;
+  let cancelled = false;
+
+  async function indexNextSession() {
+    if (cancelled) return;
+    if (nextIndex >= sessions.length) {
+      onComplete();
+      return;
+    }
+
+    const session = sessions[nextIndex++];
+    try {
+      const searchText = await buildSessionSearchText(session, {
+        isCancelled: () => cancelled,
+      });
+      if (cancelled) return;
+      session.searchText = searchText || '';
+      session._searchIndexError = null;
+    } catch (error) {
+      session.searchText = '';
+      session._searchIndexError = error;
+    }
+    session._searchIndexed = true;
+    onSessionIndexed(session, nextIndex, sessions.length);
+    schedule(indexNextSession);
+  }
+
+  schedule(indexNextSession);
+  return () => { cancelled = true; };
+}
+
 function loadSessionDetail(session) {
   if (session._detailLoaded) return session;
   const lines = fs.readFileSync(session.filePath, 'utf-8').split('\n').filter(Boolean);
@@ -445,6 +590,23 @@ function loadAllSessions() {
   return sessions;
 }
 
+function filterSessionList(sessions, filterText = '', projectFilter = '') {
+  const terms = filterText.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return sessions.filter(session => {
+    if (projectFilter && session.project !== projectFilter) return false;
+    if (terms.length === 0) return true;
+    const haystack = [
+      session.project,
+      session.topic,
+      session.customTitle || '',
+      session.gitBranch || '',
+      session.sessionId,
+      session.searchText || '',
+    ].join(' ').toLowerCase();
+    return terms.every(term => haystack.includes(term));
+  });
+}
+
 // ─── Formatting Helpers ──────────────────────────────────────────────────────
 
 function formatTimestamp(ts) {
@@ -518,8 +680,13 @@ function createApp() {
   let filteredSessions = [...allSessions];
   let selectedIndex = -1;  // -1 = "New Session", 0+ = session index
   let filterText = '';
+  let projectFilter = '';
   let isSearchMode = false;
   let sortMode = 'time';
+  let searchIndexing = allSessions.length > 0;
+  let pendingIndexRefresh = false;
+  let indexRefreshTimer = null;
+  let cancelSearchIndexing = () => {};
 
   const projectColorMap = new Map();
   const uniqueProjects = [...new Set(allSessions.map(s => s.project))];
@@ -552,9 +719,12 @@ function createApp() {
     const search = isSearchMode
       ? `{#e0af68-fg}/ ${filterText}▌{/}`
       : (filterText ? `{#e0af68-fg}/ ${filterText}{/}` : '');
+    const project = projectFilter ? `{#7dcfff-fg}[${projectFilter}]{/}` : '';
     let parts = [title, count, proj];
     parts.push(sort);
+    if (project) parts.push(project);
     if (search) parts.push(search);
+    if (searchIndexing) parts.push('{#565f89-fg}indexing search…{/}');
     header.setContent(`\n ${parts.join(' {#414868-fg}│{/} ')}`);
   }
 
@@ -818,26 +988,60 @@ function createApp() {
   }
 
   // ─── Filter ────────────────────────────────────────────────────────────
-  function applyFilter() {
-    if (!filterText) {
-      filteredSessions = [...allSessions];
+  function applyFilter(options = {}) {
+    const hadFilteredResults = filteredSessions.length > 0;
+    const previousChildBase = listPanel.childBase;
+    const selectedSession = options.preserveSelection && selectedIndex >= 0
+      ? filteredSessions[selectedIndex]
+      : null;
+    filteredSessions = filterSessionList(allSessions, filterText, projectFilter);
+    if (selectedSession && filteredSessions.includes(selectedSession)) {
+      selectedIndex = filteredSessions.indexOf(selectedSession);
     } else {
-      const terms = filterText.toLowerCase().split(/\s+/);
-      filteredSessions = allSessions.filter(s => {
-        const haystack = [s.project, s.topic, s.customTitle || '', s.gitBranch || '', s.sessionId, ...(s.userMessages || [])].join(' ').toLowerCase();
-
-        return terms.every(t => {
-          return haystack.includes(t);
-        });
-      });
+      selectedIndex = Math.min(selectedIndex, Math.max(-1, filteredSessions.length - 1));
     }
-    selectedIndex = Math.min(selectedIndex, Math.max(-1, filteredSessions.length - 1));
-    // When filtering, select first result; when clearing, select New Session
-    if (filterText && filteredSessions.length > 0) {
+    if (!options.preserveSelection && (filterText || projectFilter) && filteredSessions.length > 0) {
+      selectedIndex = 0;
+    } else if (options.preserveSelection && !hadFilteredResults
+        && (filterText || projectFilter) && filteredSessions.length > 0) {
       selectedIndex = 0;
     }
-    listPanel.childBase = 0;  // reset scroll to top
+    if (options.preserveSelection) {
+      const visibleRows = Math.max(1, listPanel.height || 1);
+      const maxBase = Math.max(0, filteredSessions.length + 1 - visibleRows);
+      const selectedRow = selectedIndex + 1;
+      let nextBase = Math.min(previousChildBase, maxBase);
+      if (selectedRow < nextBase) nextBase = selectedRow;
+      if (selectedRow >= nextBase + visibleRows) nextBase = selectedRow - visibleRows + 1;
+      listPanel.childBase = Math.max(0, Math.min(nextBase, maxBase));
+    } else {
+      listPanel.childBase = 0;
+    }
     renderAll();
+  }
+
+  function applyPendingIndexRefresh() {
+    if (!pendingIndexRefresh || popupOpen || renameMode) return false;
+    pendingIndexRefresh = false;
+    applyFilter({ preserveSelection: true });
+    return true;
+  }
+
+  function refreshIndexedSearchResults() {
+    if (!filterText && !projectFilter) return;
+    if (popupOpen || renameMode) {
+      pendingIndexRefresh = true;
+    } else {
+      applyFilter({ preserveSelection: true });
+    }
+  }
+
+  function scheduleIndexRefresh() {
+    if ((!filterText && !projectFilter) || indexRefreshTimer) return;
+    indexRefreshTimer = setTimeout(() => {
+      indexRefreshTimer = null;
+      refreshIndexedSearchResults();
+    }, 50);
   }
 
   // ─── Sort ──────────────────────────────────────────────────────────────
@@ -876,10 +1080,14 @@ function createApp() {
     popupOpen = true;
     popup.focus(); screen.render();
     popup.on('select', (item, index) => {
-      filterText = index === 0 ? '' : uniqueProjects[index - 1];
+      projectFilter = index === 0 ? '' : uniqueProjects[index - 1];
+      pendingIndexRefresh = false;
       popup.destroy(); popupOpen = false; selectedIndex = 0; applyFilter();
     });
-    popup.key(['escape', 'q'], () => { popup.destroy(); popupOpen = false; screen.render(); });
+    popup.key(['escape', 'q'], () => {
+      popup.destroy(); popupOpen = false;
+      if (!applyPendingIndexRefresh()) screen.render();
+    });
   }
 
   // ─── Key Bindings ──────────────────────────────────────────────────────
@@ -965,7 +1173,7 @@ function createApp() {
 
   // Search
   screen.key(['/'], () => {
-    if (renameMode || isSearchMode) return;
+    if (renameMode || isSearchMode || popupOpen) return;
     isSearchMode = true;
     if (!filterText) filterText = '';  // keep existing filterText if any
     updateHeader(); updateFooter(); screen.render();
@@ -984,7 +1192,7 @@ function createApp() {
       if (key.name === 'escape') {
         closeRename();
         listPanel.focus();
-        screen.render();
+        if (!applyPendingIndexRefresh()) screen.render();
         return;
       }
       if (key.name === 'backspace') {
@@ -999,6 +1207,21 @@ function createApp() {
         renderRenameInput();
       }
       return;  // swallow all keys while in rename mode
+    }
+
+    if (key.name === 'escape') {
+      if (popupOpen) return;
+      if (isSearchMode) {
+        isSearchMode = false;
+        filterText = '';
+        applyFilter();
+        return;
+      }
+      filterText = '';
+      projectFilter = '';
+      selectedIndex = -1;
+      applyFilter();
+      return;
     }
 
     // Backspace: delete search char, or exit search mode if empty
@@ -1037,7 +1260,6 @@ function createApp() {
 
     if (!isSearchMode) return;
     if (key.name === 'return' || key.name === 'enter') { isSearchMode = false; searchJustConfirmed = true; renderAll(); return; }
-    if (key.name === 'escape') { isSearchMode = false; filterText = ''; applyFilter(); return; }
     // Only accept printable characters (exclude control chars like \r \n \t)
     if (ch && ch.length === 1 && ch.charCodeAt(0) >= 32 && !key.ctrl && !key.meta) { filterText += ch; selectedIndex = -1; applyFilter(); }
   });
@@ -1046,6 +1268,7 @@ function createApp() {
   // Auto-detect: use mai-claude if available, otherwise fall back to claude
 
   function resumeSession(session, modeOverride) {
+    cancelSearchIndexing();
     process.stdout.write('\x1b[0m');
     screen.destroy();
 
@@ -1072,6 +1295,7 @@ function createApp() {
   }
 
   function startNewSession() {
+    cancelSearchIndexing();
     process.stdout.write('\x1b[0m');
     screen.destroy();
 
@@ -1120,13 +1344,13 @@ function createApp() {
 
   // Quick shortcut: n = new session
   screen.key(['n'], () => {
-    if (renameMode || isSearchMode) return;
+    if (renameMode || isSearchMode || popupOpen) return;
     startNewSession();
   });
 
   // Copy session ID
   screen.key(['c'], () => {
-    if (renameMode || isSearchMode) return;
+    if (renameMode || isSearchMode || popupOpen) return;
     if (filteredSessions.length === 0) return;
     const sid = filteredSessions[selectedIndex].sessionId;
     try {
@@ -1169,7 +1393,7 @@ function createApp() {
       confirmPopup.key(['escape', 'q'], () => {
         confirmPopup.destroy();
         popupOpen = false;
-        renderAll();
+        if (!applyPendingIndexRefresh()) renderAll();
       });
     }, 50);
   }
@@ -1236,7 +1460,8 @@ function createApp() {
         // Clear global default
         setGlobalPermissionMode(meta, '');
         footer.setContent(`\n  {#9ece6a-fg}{bold}> Global default mode cleared{/}`);
-        popup.destroy(); popupOpen = false; renderAll();
+        popup.destroy(); popupOpen = false;
+        if (!applyPendingIndexRefresh()) renderAll();
         setTimeout(() => { updateFooter(); screen.render(); }, 1500);
         return;
       }
@@ -1255,7 +1480,8 @@ function createApp() {
         const mode = PERMISSION_MODES[index - globalHeaderIdx - 1];
         setGlobalPermissionMode(meta, mode === 'default' ? '' : mode);
         footer.setContent(`\n  {#9ece6a-fg}{bold}> Global default:{/} {#bb9af7-fg}${mode}{/}`);
-        popup.destroy(); popupOpen = false; renderAll();
+        popup.destroy(); popupOpen = false;
+        if (!applyPendingIndexRefresh()) renderAll();
         setTimeout(() => { updateFooter(); screen.render(); }, 1500);
         return;
       }
@@ -1264,7 +1490,7 @@ function createApp() {
     popup.key(['escape', 'q'], () => {
       popup.destroy();
       popupOpen = false;
-      renderAll();
+      if (!applyPendingIndexRefresh()) renderAll();
     });
   }
 
@@ -1331,13 +1557,14 @@ function createApp() {
       popupOpen = false;
       deleteSession(session);
       footer.setContent(`\n  {#f7768e-fg}{bold}✗ Deleted:{/} {#565f89-fg}${session.sessionId}{/}`);
-      renderAll();
+      pendingIndexRefresh = false;
+      applyFilter({ preserveSelection: true });
       setTimeout(() => { updateFooter(); screen.render(); }, 1500);
     });
     confirmPopup.key(['n', 'escape', 'q'], () => {
       confirmPopup.destroy();
       popupOpen = false;
-      screen.render();
+      if (!applyPendingIndexRefresh()) screen.render();
     });
   }
 
@@ -1444,7 +1671,7 @@ function createApp() {
         renameConfirmPopup = null;
         renameConfirmSession = null;
         popupOpen = false;
-        renderAll();
+        if (!applyPendingIndexRefresh()) renderAll();
       });
     }, 50);
   }
@@ -1455,14 +1682,22 @@ function createApp() {
     showRenameInput(filteredSessions[selectedIndex]);
   });
 
-  screen.key(['s'], () => { if (!renameMode && !isSearchMode) cycleSort(); });
-  screen.key(['p'], () => { if (!renameMode && !isSearchMode) showProjectPicker(); });
-  screen.key(['escape'], () => {
-    if (renameMode) return;  // handled in keypress
-    if (isSearchMode) { isSearchMode = false; filterText = ''; applyFilter(); return; }
-    filterText = ''; selectedIndex = -1; applyFilter();
+  screen.key(['s'], () => { if (!renameMode && !isSearchMode && !popupOpen) cycleSort(); });
+  screen.key(['p'], () => { if (!renameMode && !isSearchMode && !popupOpen) showProjectPicker(); });
+  function quitApp() {
+    cancelSearchIndexing();
+    process.stdout.write('\x1b[0m');
+    screen.destroy();
+    process.exit(0);
+  }
+  screen.key(['q'], () => {
+    if (renameMode || popupOpen) return;
+    quitApp();
   });
-  screen.key(['q', 'C-c'], () => { if (renameMode) return; process.stdout.write('\x1b[0m'); screen.destroy(); process.exit(0); });
+  screen.key(['C-c'], () => {
+    if (renameMode) return;
+    quitApp();
+  });
 
   // Remove blessed's built-in wheel handlers (they call select which changes selection)
   listPanel.removeAllListeners('element wheeldown');
@@ -1507,6 +1742,29 @@ function createApp() {
   // ─── Go! ───────────────────────────────────────────────────────────────
   renderAll();
   listPanel.focus();
+  const cancelBackgroundIndexing = indexSessionsInBackground([...allSessions], {
+    onSessionIndexed: scheduleIndexRefresh,
+    onComplete: () => {
+      searchIndexing = false;
+      if (indexRefreshTimer) {
+        clearTimeout(indexRefreshTimer);
+        indexRefreshTimer = null;
+      }
+      if (filterText || projectFilter) {
+        refreshIndexedSearchResults();
+      } else {
+        updateHeader();
+        screen.render();
+      }
+    },
+  });
+  cancelSearchIndexing = () => {
+    cancelBackgroundIndexing();
+    if (indexRefreshTimer) {
+      clearTimeout(indexRefreshTimer);
+      indexRefreshTimer = null;
+    }
+  };
 }
 
 // ─── Exports for Testing ────────────────────────────────────────────────────
@@ -1518,9 +1776,13 @@ if (typeof module !== 'undefined') {
     // Data helpers
     getProjectDisplayName,
     extractUserText,
+    extractSearchableUserText,
     loadSessionQuick,
     loadSessionDetail,
+    buildSessionSearchText,
+    indexSessionsInBackground,
     loadAllSessions,
+    filterSessionList,
     // Formatting
     formatTimestamp,
     formatFileSize,

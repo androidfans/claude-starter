@@ -22,9 +22,13 @@ const mod = require('./index.js');
 const {
   getProjectDisplayName,
   extractUserText,
+  extractSearchableUserText,
   loadSessionQuick,
   loadSessionDetail,
+  buildSessionSearchText,
+  indexSessionsInBackground,
   loadAllSessions,
+  filterSessionList,
   formatTimestamp,
   formatFileSize,
   getProjectColor,
@@ -323,6 +327,102 @@ describe('extractUserText', () => {
       },
     };
     assert.equal(extractUserText(d), 'Describe this image');
+  });
+});
+
+describe('session search indexing', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-search-test-'));
+  });
+
+  afterEach(() => cleanup(tmpDir));
+
+  it('extracts command names and arguments but skips injected user records', () => {
+    assert.equal(extractSearchableUserText({
+      type: 'user',
+      message: { content: '<command-message>research</command-message>\n<command-name>/research</command-name>\n<command-args>search topic</command-args>' },
+    }), '/research search topic');
+    assert.equal(extractSearchableUserText({
+      type: 'user', isMeta: true,
+      message: { content: [{ type: 'text', text: 'skill-only-marker' }] },
+    }), '');
+    assert.equal(extractSearchableUserText({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', content: 'tool-only-marker' }] },
+    }), '');
+  });
+
+  it('indexes real user input and final responses only', async () => {
+    const filePath = createMockSession(tmpDir, 'search-session', [
+      { type: 'user', isMeta: true, message: { content: [{ type: 'text', text: 'skill-only-marker' }] } },
+      { type: 'user', isSidechain: false, message: { content: 'Find the lunar widget' } },
+      { type: 'assistant', message: { stop_reason: 'tool_use', content: [
+        { type: 'text', text: 'commentary-only-marker' },
+        { type: 'tool_use', name: 'Read', input: { file_path: 'tool-only-marker' } },
+      ] } },
+      { type: 'user', message: { content: [{ type: 'tool_result', content: 'tool-result-marker' }] } },
+      { type: 'assistant', message: { stop_reason: 'tool_use', content: [
+        { type: 'thinking', thinking: 'reasoning-only-marker' },
+        { type: 'tool_use', name: 'Edit', input: { new_string: 'edit-only-marker' } },
+      ] } },
+      { type: 'user', message: { content: '<task-notification>task-only-marker</task-notification>' } },
+      { type: 'assistant', message: { stop_reason: 'end_turn', content: [
+        { type: 'text', text: 'The release-summary-marker is ready.' },
+      ] } },
+      { type: 'user', message: { content: 'Follow up on deployment' } },
+      { type: 'assistant', message: { content: [
+        { type: 'text', text: 'legacy-final-marker' },
+      ] } },
+    ]);
+    const searchText = await buildSessionSearchText({ filePath });
+
+    assert.match(searchText, /find the lunar widget/);
+    assert.match(searchText, /follow up on deployment/);
+    assert.match(searchText, /release-summary-marker/);
+    assert.match(searchText, /legacy-final-marker/);
+    for (const excluded of ['skill-only-marker', 'commentary-only-marker', 'tool-only-marker',
+      'tool-result-marker', 'reasoning-only-marker', 'edit-only-marker', 'task-only-marker']) {
+      assert.doesNotMatch(searchText, new RegExp(excluded));
+    }
+  });
+
+  it('defers indexing and processes sessions incrementally', async () => {
+    const sessions = [
+      { sessionId: 'one', filePath: createMockSession(tmpDir, 'one', [
+        { type: 'user', message: { content: 'first-search-marker' } },
+      ]) },
+      { sessionId: 'two', filePath: createMockSession(tmpDir, 'two', [
+        { type: 'user', message: { content: 'second-search-marker' } },
+      ]) },
+    ];
+    const scheduled = [];
+    const indexed = [];
+    let completed = false;
+
+    indexSessionsInBackground(sessions, {
+      schedule: callback => scheduled.push(callback),
+      onSessionIndexed: session => indexed.push(session.sessionId),
+      onComplete: () => { completed = true; },
+    });
+
+    assert.equal(indexed.length, 0);
+    await scheduled.shift()();
+    assert.deepEqual(indexed, ['one']);
+    await scheduled.shift()();
+    assert.deepEqual(indexed, ['one', 'two']);
+    await scheduled.shift()();
+    assert.equal(completed, true);
+  });
+
+  it('combines exact project filtering with text and renamed titles', () => {
+    const sessions = [
+      { sessionId: 'alpha', project: 'project-alpha', topic: 'first', customTitle: 'Launch Notes', searchText: 'release marker' },
+      { sessionId: 'beta', project: 'project-beta', topic: 'second', searchText: 'mentions project-alpha release marker' },
+    ];
+    assert.deepEqual(filterSessionList(sessions, 'release', 'project-alpha').map(s => s.sessionId), ['alpha']);
+    assert.deepEqual(filterSessionList(sessions, 'launch notes', '').map(s => s.sessionId), ['alpha']);
   });
 });
 
