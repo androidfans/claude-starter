@@ -34,6 +34,7 @@ const blessed = require('blessed');
 const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
+const { StringDecoder } = require('string_decoder');
 const { spawn, execSync } = require('child_process');
 const os = require('os');
 
@@ -175,7 +176,10 @@ function updateSessionTitle(meta, session, newTitle) {
   if (!meta.sessions[session.sessionId]) meta.sessions[session.sessionId] = {};
   meta.sessions[session.sessionId].customTitle = normalizedTitle || undefined;
   if (!normalizedTitle) delete meta.sessions[session.sessionId].customTitle;
-  session.customTitle = normalizedTitle;
+  session._customTitleFromMeta = !!normalizedTitle;
+  // Clearing the local override reveals the next title in the established
+  // priority order instead of hiding the transcript title until restart.
+  session.customTitle = normalizedTitle || session._transcriptTitle || '';
   return normalizedTitle;
 }
 
@@ -213,7 +217,7 @@ function getProjectDisplayName(dirName) {
   return name || dirName.split('-').pop() || '~';
 }
 
-function loadSessionQuick(filePath, projectName) {
+function loadSessionQuick(filePath, projectName, options = {}) {
   const sessionId = path.basename(filePath, '.jsonl');
   const stat = fs.statSync(filePath);
 
@@ -251,6 +255,7 @@ function loadSessionQuick(filePath, projectName) {
   let firstUserMsg = '';
   let userMsgCount = 0;
   let customTitle = '';
+  let aiTitle = '';
 
   const headLines = headStr.split('\n').filter(Boolean);
   for (const line of headLines) {
@@ -264,9 +269,10 @@ function loadSessionQuick(filePath, projectName) {
       if (!cwd && d.cwd) cwd = d.cwd;
       if (!permissionMode && d.permissionMode) permissionMode = d.permissionMode;
       if (d.type === 'custom-title' && d.customTitle) customTitle = d.customTitle;
+      if (d.type === 'ai-title' && d.aiTitle) aiTitle = d.aiTitle;
       if (d.type === 'user') {
         userMsgCount++;
-        if (!firstUserMsg) firstUserMsg = extractUserText(d);
+        if (!firstUserMsg) firstUserMsg = extractSearchableUserText(d);
       }
     } catch (e) {
       // The line was truncated by the head buffer. Try to salvage metadata
@@ -287,22 +293,9 @@ function loadSessionQuick(filePath, projectName) {
         const cwdMatch = line.match(/"cwd"\s*:\s*"([^"]+)"/);
         if (cwdMatch) cwd = cwdMatch[1];
       }
-      // Try to extract user message text from the truncated JSON line.
-      // User messages have "type":"user" and text content embedded inside.
-      if (!firstUserMsg && /"type"\s*:\s*"user"/.test(line)) {
-        userMsgCount++;
-        // Match the text field inside message.content (handles both string
-        // content and array-of-objects content structures).
-        const textMatch = line.match(/"text"\s*:\s*"((?:[^"\\]|\\.)*)/) ||
-                          line.match(/"content"\s*:\s*"((?:[^"\\]|\\.)*)/);
-        if (textMatch) {
-          let text = '';
-          try { text = JSON.parse('"' + textMatch[1] + '"'); } catch { text = textMatch[1]; }
-          if (!text.startsWith('<local-command') && !text.startsWith('<command-')) {
-            firstUserMsg = text.substring(0, 200);
-          }
-        }
-      }
+      // A partial user record cannot safely reveal whether metadata flags or
+      // nested tool-result blocks occur beyond this buffer. The fallback full
+      // scan below handles topics only after parsing the complete JSON line.
     }
   }
 
@@ -314,13 +307,19 @@ function loadSessionQuick(filePath, projectName) {
         if (d.timestamp) lastTs = d.timestamp;
         if (d.type === 'user') {
           userMsgCount++;
-          // If no real user message was found in the head (all were commands),
-          // try to pick one from the tail as a fallback topic.
-          if (!firstUserMsg) firstUserMsg = extractUserText(d);
         }
         if (d.type === 'custom-title' && d.customTitle) customTitle = d.customTitle;
+        if (d.type === 'ai-title' && d.aiTitle) aiTitle = d.aiTitle;
       } catch (e) { /* partial line */ }
     }
+  }
+
+  // Metadata and a large trailing tool result can leave the first real prompt
+  // outside both quick samples. Only pay for a full scan when the normal fast
+  // path did not find a searchable user message.
+  const topicNeedsScan = !firstUserMsg && options.deferTopicScan && stat.size > HEAD_SIZE;
+  if (!firstUserMsg && !topicNeedsScan) {
+    firstUserMsg = findFirstSearchableUserMessage(filePath);
   }
 
   const estimatedMessages = Math.max(userMsgCount, Math.ceil(stat.size / 500 * 0.3));
@@ -340,11 +339,13 @@ function loadSessionQuick(filePath, projectName) {
 
   return {
     sessionId, project: projectName,
-    topic: topic || '(no user messages)',
-    customTitle, permissionMode,
+    topic: topic || (topicNeedsScan ? '(indexing topic…)' : '(no user messages)'),
+    customTitle: customTitle || aiTitle, permissionMode,
     firstTs, lastTs, version, gitBranch, cwd,
     fileSize: stat.size, duration: durationStr,
     estimatedMessages, filePath, _detailLoaded: false,
+    _transcriptTitle: customTitle || aiTitle,
+    _topicNeedsScan: topicNeedsScan,
   };
 }
 
@@ -368,7 +369,9 @@ function normalizeSearchableUserInput(text) {
   if (typeof text !== 'string') return '';
   let normalized = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, ' ').trim();
   if (!normalized) return '';
-  if (/^<(?:task-notification|local-command-caveat|local-command-stdout)>/i.test(normalized)) return '';
+  if (/^\[Request interrupted by user(?: for tool use)?\]$/i.test(normalized)) return '';
+  if (/^<(?:task-notification|local-command(?:-caveat|-stdout)?)>/i.test(normalized)) return '';
+  if (/^<command-/i.test(normalized) && !/^<command-message>/i.test(normalized)) return '';
 
   if (/<command-message>/i.test(normalized)) {
     const commandName = normalized.match(/<command-name>([\s\S]*?)<\/command-name>/i)?.[1] || '';
@@ -388,42 +391,171 @@ function extractSearchableUserText(entry) {
   if (entry.type !== 'user' || entry.isMeta || entry.isSidechain) return '';
   const content = entry.message && entry.message.content;
   if (typeof content === 'string') return normalizeSearchableUserInput(content);
-  if (!Array.isArray(content) || content.some(part => part && part.type === 'tool_result')) return '';
+  if (!Array.isArray(content)) return '';
   return normalizeSearchableUserInput(content
     .filter(part => part && part.type === 'text' && typeof part.text === 'string')
     .map(part => part.text)
     .join('\n'));
 }
 
+function classifyUserSearchEntry(entry) {
+  if (entry.type !== 'user' || entry.isMeta || entry.isSidechain) {
+    return { kind: 'internal', text: '' };
+  }
+  const content = entry.message && entry.message.content;
+  const rawText = typeof content === 'string'
+    ? content
+    : (Array.isArray(content)
+      ? content.filter(part => part && part.type === 'text').map(part => part.text || '').join('\n')
+      : '');
+  // Claude emits this as a standalone control record. Keep the exact match so
+  // quoted markers or reminder-bearing user text do not cancel a real turn.
+  if (/^\[Request interrupted by user(?: for tool use)?\]$/i.test(rawText.trim())) {
+    return { kind: 'interruption', text: '' };
+  }
+  const text = extractSearchableUserText(entry);
+  if (text) return { kind: 'searchable', text };
+  // Preserve the existing text-led session scope: attachment-only records do
+  // not create searchable turns solely for the full-text search feature.
+  return { kind: 'internal', text: '' };
+}
+
+function findFirstSearchableUserMessage(filePath) {
+  const fd = fs.openSync(filePath, 'r');
+  const chunk = Buffer.alloc(65536);
+  const decoder = new StringDecoder('utf8');
+  let lineSegments = [];
+
+  function inspect(line) {
+    if (!line || !isSearchRelevantLine(line) || isPureToolResultLine(line)) return '';
+    try {
+      return extractSearchableUserText(JSON.parse(line));
+    } catch (_) {
+      return '';
+    }
+  }
+
+  try {
+    while (true) {
+      const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      const decoded = decoder.write(chunk.subarray(0, bytesRead));
+      let start = 0;
+      for (let newline = decoded.indexOf('\n'); newline !== -1; newline = decoded.indexOf('\n', start)) {
+        const segment = decoded.slice(start, newline);
+        const line = lineSegments.length > 0 ? lineSegments.join('') + segment : segment;
+        lineSegments = [];
+        const text = inspect(line);
+        if (text) return text;
+        start = newline + 1;
+      }
+      if (start < decoded.length) lineSegments.push(decoded.slice(start));
+    }
+    const finalSegment = decoder.end();
+    if (finalSegment) lineSegments.push(finalSegment);
+    return inspect(lineSegments.join(''));
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function extractAssistantSearchEntry(entry) {
   if (entry.type !== 'assistant' || entry.isSidechain) return { text: '', hasToolUse: false };
-  const content = entry.message && entry.message.content;
+  const message = entry.message;
+  if (!message || typeof message !== 'object') return { text: '', hasToolUse: false };
+  const content = message.content;
+  if (entry.isApiErrorMessage) {
+    return { text: '', hasToolUse: false };
+  }
   if (!Array.isArray(content)) return { text: '', hasToolUse: false };
-  const text = content
+  let text = content
     .filter(part => part && part.type === 'text' && typeof part.text === 'string')
     .map(part => part.text.trim())
     .filter(Boolean)
     .join('\n');
+  // Claude Code injects this reminder into assistant records; it is not a
+  // user-facing answer, but a real response can follow it in the same block.
+  if (/^The task tools haven't been used recently\./.test(text)) {
+    const reminderEnd = 'This is just a gentle reminder - ignore if not applicable.';
+    const endIndex = text.indexOf(reminderEnd);
+    // Without the known terminator there is no reliable boundary between the
+    // injected reminder and user-visible text, so exclude the ambiguous block.
+    text = endIndex === -1 ? '' : text.slice(endIndex + reminderEnd.length).trim();
+  }
+  if (text === 'No response requested.') text = '';
   return { text, hasToolUse: content.some(part => part && part.type === 'tool_use') };
 }
 
 function isSearchRelevantLine(line) {
+  // Claude serializes top-level `type` after `message` in some records, so a
+  // long response may place it beyond the head prefix. The tail still avoids
+  // parsing large tool-result records while covering both known key orders.
+  const sample = line.length <= 8192
+    ? line
+    : line.substring(0, 4096) + line.slice(-4096);
+  return /"type"\s*:\s*"(?:user|assistant|custom-title|ai-title)"/.test(sample);
+}
+
+function isPureToolResultLine(line) {
+  // In Claude's JSONL schema the content block type precedes the potentially
+  // huge tool payload. Find the end of that first block without JSON.parse so
+  // multi-megabyte results stay cheap, but only skip when it is the array's
+  // sole block. Mixed tool_result + text records are real user input.
   const head = line.substring(0, 4096);
-  return /"type"\s*:\s*"(?:user|assistant)"/.test(head);
+  const contentMatch = /"content"\s*:\s*\[\s*\{/.exec(head);
+  if (!contentMatch) return false;
+  const objectStart = contentMatch.index + contentMatch[0].lastIndexOf('{');
+  const blockPrefix = head.substring(objectStart);
+  // The optional tool_use_id prefix covers both observed key orders:
+  // {type, ...} and {tool_use_id, type, ...}.
+  if (!/^\{\s*(?:"tool_use_id"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*)?"type"\s*:\s*"tool_result"/.test(blockPrefix)) {
+    return false;
+  }
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = objectStart; i < line.length; i++) {
+    const char = line[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+    } else if (char === '{') {
+      depth++;
+    } else if (char === '}' && --depth === 0) {
+      let next = i + 1;
+      while (/\s/.test(line[next] || '')) next++;
+      return line[next] === ']';
+    }
+  }
+  return false;
 }
 
 async function buildSessionSearchText(session, options = {}) {
   const userInputs = new Set();
   const finalAnswers = new Set();
+  let transcriptCustomTitle = '';
+  let transcriptAiTitle = '';
   let turnHasUserInput = false;
-  let finalCandidate = '';
+  let completedAnswers = [];
   let legacyCandidate = '';
 
   function commitTurn() {
-    const answer = finalCandidate || legacyCandidate;
-    if (turnHasUserInput && answer) finalAnswers.add(answer);
-    finalCandidate = '';
+    if (turnHasUserInput) {
+      if (completedAnswers.length > 0) {
+        for (const answer of completedAnswers) finalAnswers.add(answer.text);
+      } else if (legacyCandidate) {
+        finalAnswers.add(legacyCandidate);
+      }
+    }
+    completedAnswers = [];
     legacyCandidate = '';
+    turnHasUserInput = false;
   }
 
   const input = fs.createReadStream(session.filePath, { encoding: 'utf-8' });
@@ -438,20 +570,54 @@ async function buildSessionSearchText(session, options = {}) {
       input.destroy();
       return null;
     }
+    if (isPureToolResultLine(line)) {
+      // Sidechain results follow a tool-use record, which has already cleared
+      // any main-thread legacy candidate, so this fast path need not parse them.
+      legacyCandidate = '';
+      continue;
+    }
+    // Do not regex-skip assistant tool-use records: their shape overlaps
+    // user-visible assistant text, while the large local payloads are tool
+    // results handled above. Parsing here preserves search correctness.
     if (!isSearchRelevantLine(line)) continue;
 
     let entry;
     try { entry = JSON.parse(line); } catch (_) { continue; }
 
-    const userText = extractSearchableUserText(entry);
-    if (userText) {
+    if (entry.type === 'custom-title' || entry.type === 'ai-title') {
+      const title = entry.type === 'custom-title' ? entry.customTitle : entry.aiTitle;
+      if (typeof title === 'string' && title.trim()) {
+        if (entry.type === 'custom-title') transcriptCustomTitle = title.trim();
+        else transcriptAiTitle = title.trim();
+      }
+      continue;
+    }
+
+    const userEntry = classifyUserSearchEntry(entry);
+    if (userEntry.kind === 'interruption') {
+      // stop_sequence output can be a valid final response, but not when the
+      // transcript immediately marks that generation as user-interrupted.
+      completedAnswers = completedAnswers.filter(answer => answer.stopReason === 'end_turn');
+      legacyCandidate = '';
+      continue;
+    }
+
+    if (userEntry.kind === 'searchable') {
       commitTurn();
-      userInputs.add(userText);
+      if (userEntry.text) userInputs.add(userEntry.text);
       turnHasUserInput = true;
       continue;
     }
 
-    if (entry.type !== 'assistant' || !turnHasUserInput) continue;
+    if (entry.type !== 'assistant' || entry.isSidechain || !turnHasUserInput) continue;
+    if (entry.isApiErrorMessage) {
+      // An API error closes an unfinished generation. Earlier status messages
+      // in the same turn are not the final answer; a later recovery can add a
+      // new completed candidate without discarding the searchable user input.
+      completedAnswers = [];
+      legacyCandidate = '';
+      continue;
+    }
     const { text, hasToolUse } = extractAssistantSearchEntry(entry);
     const stopReason = entry.message && entry.message.stop_reason;
     if (hasToolUse || stopReason === 'tool_use') {
@@ -460,7 +626,7 @@ async function buildSessionSearchText(session, options = {}) {
     }
     if (!text) continue;
     if (stopReason) {
-      finalCandidate = text;
+      completedAnswers.push({ text, stopReason });
       legacyCandidate = '';
     } else {
       // Older Claude transcripts omit stop_reason. A pure-text response is a
@@ -470,6 +636,23 @@ async function buildSessionSearchText(session, options = {}) {
   }
 
   commitTurn();
+  if (session._topicNeedsScan) {
+    const firstUserInput = userInputs.values().next().value || '';
+    let topic = firstUserInput.replace(/\n/g, ' ').trim();
+    if (topic.length > 120) topic = topic.substring(0, 120) + '…';
+    session.topic = topic || '(no user messages)';
+    session._topicNeedsScan = false;
+    session._topicResolvedInIndex = true;
+  }
+  const resolvedTranscriptTitle = transcriptCustomTitle || transcriptAiTitle;
+  session._transcriptTitle = resolvedTranscriptTitle;
+  if (resolvedTranscriptTitle && !session._customTitleFromMeta) {
+    const titleChanged = session.customTitle !== resolvedTranscriptTitle;
+    session.customTitle = resolvedTranscriptTitle;
+    if (titleChanged) session._titleResolvedInIndex = true;
+  }
+  // customTitle is searched directly by filterSessionList so runtime renames
+  // cannot leave a stale title embedded in this immutable transcript index.
   return [...userInputs, ...finalAnswers].join('\n').toLowerCase();
 }
 
@@ -498,6 +681,8 @@ function indexSessionsInBackground(sessions, options = {}) {
     } catch (error) {
       session.searchText = '';
       session._searchIndexError = error;
+      // An I/O failure does not prove an unresolved transcript has no user
+      // messages; keep its pending topic rather than misclassifying it.
     }
     session._searchIndexed = true;
     onSessionIndexed(session, nextIndex, sessions.length);
@@ -513,16 +698,23 @@ function loadSessionDetail(session) {
   const lines = fs.readFileSync(session.filePath, 'utf-8').split('\n').filter(Boolean);
 
   let userMessages = [], assistantSnippets = [], totalMessages = 0;
+  let firstSearchableUserMessage = '';
+  let transcriptCustomTitle = '';
+  let transcriptAiTitle = '';
   let toolsUsed = new Set();
 
   for (const line of lines) {
     try {
       const d = JSON.parse(line);
-      if (d.type === 'custom-title' && d.customTitle) session.customTitle = d.customTitle;
+      if (d.type === 'custom-title' && d.customTitle) transcriptCustomTitle = d.customTitle;
+      if (d.type === 'ai-title' && d.aiTitle) transcriptAiTitle = d.aiTitle;
       if (d.type === 'user') {
         totalMessages++;
         const text = extractUserText(d);
         if (text) userMessages.push(text.substring(0, 300));
+        if (!firstSearchableUserMessage) {
+          firstSearchableUserMessage = extractSearchableUserText(d);
+        }
       }
       if (d.type === 'assistant') {
         totalMessages++;
@@ -547,16 +739,27 @@ function loadSessionDetail(session) {
   session.estimatedMessages = totalMessages;
   session.toolsUsed = Array.from(toolsUsed);
   session._detailLoaded = true;
+  session._transcriptTitle = transcriptCustomTitle || transcriptAiTitle;
+  if (!session._customTitleFromMeta) {
+    session.customTitle = session._transcriptTitle || session.customTitle;
+  }
 
-  if (userMessages.length > 0) {
-    let topic = userMessages[0].replace(/\n/g, ' ').trim();
+  if (firstSearchableUserMessage) {
+    let topic = firstSearchableUserMessage.replace(/\n/g, ' ').trim();
     if (topic.length > 120) topic = topic.substring(0, 120) + '…';
     session.topic = topic;
   }
   return session;
 }
 
-function loadAllSessions() {
+function isSessionListable(session) {
+  return !!session.firstTs
+    && session.topic !== '(no user messages)'
+    && !/^warmup$/i.test(session.topic.trim())
+    && !excludePatterns.some(re => re.test(session.topic));
+}
+
+function loadAllSessions(options = {}) {
   const sessions = [];
   if (!fs.existsSync(PROJECTS_DIR)) return sessions;
 
@@ -571,13 +774,14 @@ function loadAllSessions() {
     const files = fs.readdirSync(projPath).filter(f => f.endsWith('.jsonl'));
     for (const file of files) {
       try {
-        const session = loadSessionQuick(path.join(projPath, file), projectName);
+        const session = loadSessionQuick(path.join(projPath, file), projectName, options);
         // Skip sessions without timestamps, without real user messages, or warmup sessions
-        if (session.firstTs
-            && session.topic !== '(no user messages)'
-            && !/^warmup$/i.test(session.topic.trim())
-            && !excludePatterns.some(re => re.test(session.topic))
-        ) sessions.push(session);
+        // Keep unresolved sessions visible while the TUI resolves them in the
+        // background; synchronously enforcing topic exclusions would restore
+        // the startup pause this deferred path exists to remove.
+        if (session.firstTs && (session._topicNeedsScan || isSessionListable(session))) {
+          sessions.push(session);
+        }
       } catch (e) { /* skip */ }
     }
   }
@@ -595,15 +799,17 @@ function filterSessionList(sessions, filterText = '', projectFilter = '') {
   return sessions.filter(session => {
     if (projectFilter && session.project !== projectFilter) return false;
     if (terms.length === 0) return true;
-    const haystack = [
+    const metadataHaystack = [
       session.project,
       session.topic,
       session.customTitle || '',
       session.gitBranch || '',
       session.sessionId,
-      session.searchText || '',
     ].join(' ').toLowerCase();
-    return terms.every(term => haystack.includes(term));
+    // searchText is normalized once by the background indexer and can be much
+    // larger than the live metadata, so do not copy/lowercase it per keystroke.
+    const transcriptHaystack = session.searchText || '';
+    return terms.every(term => metadataHaystack.includes(term) || transcriptHaystack.includes(term));
   });
 }
 
@@ -665,7 +871,9 @@ function runListMode(limit) {
 // ─── TUI Application ────────────────────────────────────────────────────────
 
 function createApp() {
-  const allSessions = loadAllSessions();
+  // Let the existing background index resolve ambiguous large transcripts so
+  // the TUI can render before any full-file fallback scan.
+  const allSessions = loadAllSessions({ deferTopicScan: true });
   const meta = loadMeta();
 
   // Apply meta customTitles — these take priority over JSONL titles
@@ -674,6 +882,7 @@ function createApp() {
     const sm = meta.sessions[session.sessionId];
     if (sm && sm.customTitle) {
       session.customTitle = sm.customTitle;
+      session._customTitleFromMeta = true;
     }
   }
 
@@ -689,8 +898,8 @@ function createApp() {
   let cancelSearchIndexing = () => {};
 
   const projectColorMap = new Map();
-  const uniqueProjects = [...new Set(allSessions.map(s => s.project))];
-  uniqueProjects.forEach(p => getProjectColor(p, projectColorMap));
+  const getUniqueProjects = () => [...new Set(allSessions.map(s => s.project))];
+  getUniqueProjects().forEach(p => getProjectColor(p, projectColorMap));
 
   // ─── Screen ────────────────────────────────────────────────────────────
   const screen = blessed.screen({
@@ -714,7 +923,7 @@ function createApp() {
   function updateHeader() {
     const title = '{bold}{#7aa2f7-fg}Claude Starter{/}';
     const count = `{#9ece6a-fg}${filteredSessions.length}{/}{#565f89-fg}/${allSessions.length} sessions{/}`;
-    const proj = `{#bb9af7-fg}${uniqueProjects.length}{/}{#565f89-fg} projects{/}`;
+    const proj = `{#bb9af7-fg}${getUniqueProjects().length}{/}{#565f89-fg} projects{/}`;
     const sort = `{#73daca-fg}[${sortMode}]{/}`;
     const search = isSearchMode
       ? `{#e0af68-fg}/ ${filterText}▌{/}`
@@ -871,7 +1080,7 @@ function createApp() {
   }
 
   // ─── Render Detail Panel ───────────────────────────────────────────────
-  function renderDetail() {
+  function renderDetail(options = {}) {
     if (selectedIndex === -1) {
       const cli = CLI.name;
       const defaultMode = meta.defaultPermissionMode || '';
@@ -900,6 +1109,15 @@ function createApp() {
     }
 
     const session = filteredSessions[selectedIndex];
+    if (options.deferLoad && !session._detailLoaded) {
+      detailPanel.setContent(
+        `\n {#7dcfff-fg}{bold}${esc(session.customTitle || session.topic)}{/}\n\n`
+        + ' {#565f89-fg}Search match indexed. Navigate to load its preview.{/}',
+      );
+      detailPanel.setScroll(0);
+      return;
+    }
+    const previousListLabel = session.customTitle || session.topic;
     loadSessionDetail(session);
 
     // Meta customTitle takes priority over JSONL
@@ -975,13 +1193,14 @@ function createApp() {
 
     detailPanel.setContent(c);
     detailPanel.setScroll(0);
+    if ((session.customTitle || session.topic) !== previousListLabel) refreshList();
   }
 
   // ─── Render All ────────────────────────────────────────────────────────
-  function renderAll() {
+  function renderAll(options = {}) {
     updateHeader();
     refreshList();
-    renderDetail();
+    renderDetail(options);
     updateFooter();
     listPanel.focus();
     screen.render();
@@ -1017,7 +1236,7 @@ function createApp() {
     } else {
       listPanel.childBase = 0;
     }
-    renderAll();
+    renderAll({ deferLoad: options.preserveSelection });
   }
 
   function applyPendingIndexRefresh() {
@@ -1063,7 +1282,8 @@ function createApp() {
   let popupOpen = false;
 
   function showProjectPicker() {
-    const projects = ['  All Projects', ...uniqueProjects.map(p => `  ${p}`)];
+    const projectNames = getUniqueProjects();
+    const projects = ['  All Projects', ...projectNames.map(p => `  ${p}`)];
     const popup = blessed.list({
       parent: screen, top: 'center', left: 'center',
       width: Math.min(50, Math.max(...projects.map(p => p.length)) + 8),
@@ -1080,7 +1300,7 @@ function createApp() {
     popupOpen = true;
     popup.focus(); screen.render();
     popup.on('select', (item, index) => {
-      projectFilter = index === 0 ? '' : uniqueProjects[index - 1];
+      projectFilter = index === 0 ? '' : projectNames[index - 1];
       pendingIndexRefresh = false;
       popup.destroy(); popupOpen = false; selectedIndex = 0; applyFilter();
     });
@@ -1743,7 +1963,25 @@ function createApp() {
   renderAll();
   listPanel.focus();
   const cancelBackgroundIndexing = indexSessionsInBackground([...allSessions], {
-    onSessionIndexed: scheduleIndexRefresh,
+    onSessionIndexed: session => {
+      const topicResolved = session._topicResolvedInIndex;
+      const titleResolved = session._titleResolvedInIndex;
+      if (topicResolved || titleResolved) {
+        session._topicResolvedInIndex = false;
+        session._titleResolvedInIndex = false;
+        if (topicResolved && !isSessionListable(session)) {
+          const index = allSessions.indexOf(session);
+          if (index !== -1) allSessions.splice(index, 1);
+        }
+        if (popupOpen || renameMode) {
+          pendingIndexRefresh = true;
+        } else {
+          applyFilter({ preserveSelection: true });
+        }
+      } else {
+        scheduleIndexRefresh();
+      }
+    },
     onComplete: () => {
       searchIndexing = false;
       if (indexRefreshTimer) {
