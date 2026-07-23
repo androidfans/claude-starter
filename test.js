@@ -1054,9 +1054,6 @@ describe('loadSessionDetail', () => {
     assert.equal(detailed.totalMessages, 4);
     assert.equal(detailed.userMessages.length, 2);
     assert.equal(detailed.assistantSnippets.length, 2);
-    assert.deepEqual(detailed.conversationMessages.map(message => message.role), [
-      'user', 'assistant', 'user', 'assistant',
-    ]);
     assert.ok(detailed.userMessages[0].includes('Question 1'));
     assert.ok(detailed.assistantSnippets[0].includes('Answer 1'));
     assert.equal(detailed._detailLoaded, true);

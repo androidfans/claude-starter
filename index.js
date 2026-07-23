@@ -697,7 +697,7 @@ function loadSessionDetail(session) {
   if (session._detailLoaded) return session;
   const lines = fs.readFileSync(session.filePath, 'utf-8').split('\n').filter(Boolean);
 
-  let userMessages = [], assistantSnippets = [], conversationMessages = [], totalMessages = 0;
+  let userMessages = [], assistantSnippets = [], totalMessages = 0;
   let firstSearchableUserMessage = '';
   let transcriptCustomTitle = '';
   let transcriptAiTitle = '';
@@ -711,11 +711,7 @@ function loadSessionDetail(session) {
       if (d.type === 'user') {
         totalMessages++;
         const text = extractUserText(d);
-        if (text) {
-          const preview = text.substring(0, 300);
-          userMessages.push(preview);
-          conversationMessages.push({ role: 'user', text: preview });
-        }
+        if (text) userMessages.push(text.substring(0, 300));
         if (!firstSearchableUserMessage) {
           firstSearchableUserMessage = extractSearchableUserText(d);
         }
@@ -724,16 +720,12 @@ function loadSessionDetail(session) {
         totalMessages++;
         const msg = d.message;
         if (msg && typeof msg === 'object' && Array.isArray(msg.content)) {
-          let assistantPreview = '';
           for (const c of msg.content) {
-            if (!assistantPreview && c && c.type === 'text' && c.text) {
-              assistantPreview = c.text.substring(0, 400);
+            if (c && c.type === 'text' && c.text) {
+              assistantSnippets.push(c.text.substring(0, 400));
+              break;
             }
             if (c && c.type === 'tool_use') toolsUsed.add(c.name || 'unknown');
-          }
-          if (assistantPreview) {
-            assistantSnippets.push(assistantPreview);
-            conversationMessages.push({ role: 'assistant', text: assistantPreview });
           }
         }
       }
@@ -743,7 +735,6 @@ function loadSessionDetail(session) {
 
   session.userMessages = userMessages;
   session.assistantSnippets = assistantSnippets;
-  session.conversationMessages = conversationMessages;
   session.totalMessages = totalMessages;
   session.estimatedMessages = totalMessages;
   session.toolsUsed = Array.from(toolsUsed);
@@ -1216,19 +1207,21 @@ function createApp() {
     metaContent += sep;
 
     let messagesContent = '';
-    const messages = session.conversationMessages || [];
+    const messages = session.userMessages || [];
+    const assists = session.assistantSnippets || [];
     if (messages.length === 0) {
       messagesContent = `\n  {#565f89-fg}(no readable messages){/}`;
     } else {
-      messages.forEach(({ role, text }) => {
-        const clean = esc(text.replace(/\n/g, ' ').trim());
+      messages.forEach((message, index) => {
+        const clean = esc(message.replace(/\n/g, ' ').trim());
         const trunc = clean.length > 80 ? clean.substring(0, 80) + '…' : clean;
-        if (role === 'user') {
-          // Preserve the original visual grouping: each user turn starts after
-          // a blank line, while Claude's response stays attached to that turn.
-          messagesContent += `${messagesContent ? '\n' : ''}\n {#7aa2f7-fg}{bold}You >{/} ${trunc}`;
-        } else {
-          messagesContent += `\n {#9ece6a-fg}Claude >{/} {#565f89-fg}${trunc}{/}`;
+        messagesContent += `${messagesContent ? '\n' : ''}\n {#7aa2f7-fg}{bold}You >{/} ${trunc}`;
+        if (assists[index]) {
+          const assistantClean = esc(assists[index].replace(/\n/g, ' ').trim());
+          const assistantTrunc = assistantClean.length > 80
+            ? assistantClean.substring(0, 80) + '…'
+            : assistantClean;
+          messagesContent += `\n {#9ece6a-fg}Claude >{/} {#565f89-fg}${assistantTrunc}{/}`;
         }
       });
     }

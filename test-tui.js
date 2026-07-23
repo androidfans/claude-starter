@@ -395,6 +395,17 @@ describe('TUI — Initial State', () => {
     );
   });
 
+  it('shows at most one Claude preview for each user message', () => {
+    fireScreenKey('home');
+    pressDown();
+    pressDown();
+    assert.equal((W.detailMessages._content.match(/Claude >/g) || []).length, 1);
+    assert.equal((W.detailMessages._content.match(/You >/g) || []).length, 1);
+
+    fireScreenKey('home');
+    pressDown();
+  });
+
   it('scrolls only the middle conversation panel', () => {
     const metaScroll = W.detailMeta._scrollPos;
     const messageScroll = W.detailMessages._scrollPos;
