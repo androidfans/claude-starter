@@ -181,6 +181,9 @@ const mockBlessed = {
     if (opts.parent === mockScreen && opts.top === 0 && opts.height === 3) W.header = w;
     if (opts.parent === mockScreen && opts.bottom === 0) W.footer = w;
     if (opts.parent === mockScreen && opts.top === 4 && opts.left && String(opts.left).includes('50%')) W.detail = w;
+    if (opts.name === 'detail-meta') W.detailMeta = w;
+    if (opts.name === 'detail-messages') W.detailMessages = w;
+    if (opts.name === 'detail-action') W.detailAction = w;
     return w;
   },
   list: (opts) => {
@@ -329,7 +332,12 @@ function pressUp() {
 
 function headerText()  { return W.header ? W.header._content : ''; }
 function footerText()  { return W.footer ? W.footer._content : ''; }
-function detailText()  { return W.detail ? W.detail._content : ''; }
+function detailText()  {
+  return [W.detailMeta, W.detailMessages, W.detailAction]
+    .filter(Boolean)
+    .map(widget => widget._content)
+    .join('\n');
+}
 function listItems()   { return W.list ? W.list._items : []; }
 function listSelected(){ return W.list ? W.list._selectedIndex : -1; }
 function lastPopup()   { return allPopups[allPopups.length - 1]; }
@@ -374,11 +382,26 @@ describe('TUI — Initial State', () => {
     assert.ok(detailText().includes('New Conversation'), `Detail should show new conversation: ${detailText().substring(0, 100)}`);
   });
 
-  it('expands the conversation preview for taller detail panes', () => {
-    W.detail.height = 80;
+  it('shows every historical message preview regardless of pane height', () => {
     fireScreenKey('home');
     pressDown();
-    assert.match(detailText(), /extra prompt 11/);
+    assert.match(detailText(), /extra prompt 20/);
+  });
+
+  it('scrolls only the middle conversation panel', () => {
+    const metaScroll = W.detailMeta._scrollPos;
+    const messageScroll = W.detailMessages._scrollPos;
+    const actionScroll = W.detailAction._scrollPos;
+
+    W.detailMeta.emit('wheeldown');
+    W.detailMessages.emit('wheeldown');
+    W.detailAction.emit('wheeldown');
+
+    assert.equal(W.detailMeta._scrollPos, metaScroll);
+    assert.equal(W.detailMessages._scrollPos, messageScroll + 2);
+    assert.equal(W.detailAction._scrollPos, actionScroll);
+    assert.match(W.detailMeta._content, /Session/);
+    assert.match(W.detailAction._content, /Enter.*resume this conversation/);
   });
 
   it('footer shows all shortcut keys', () => {
