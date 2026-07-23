@@ -462,6 +462,15 @@ describe('TUI — Initial State', () => {
     assert.match(W.detailAction._content, /Enter.*resume this conversation/);
   });
 
+  it('preserves message scroll across same-session rerenders', () => {
+    W.detailMessages.childBase = 4;
+    W.detailMessages.childOffset = 0;
+
+    W.list.emit('select item', null, 1);
+
+    assert.equal(W.detailMessages.getScroll(), 4);
+  });
+
   it('sizes fixed panels from wrapped screen lines', () => {
     W.detail.width = 39;
     W.detailMeta.width = 39;

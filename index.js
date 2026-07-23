@@ -1110,6 +1110,7 @@ function createApp() {
   let currentActionContent = '';
   let detailUsesUnifiedScroll = false;
   let unifiedMetaHeight = 0;
+  let currentDetailKey = null;
 
   function layoutDetailPanels() {
     detailMetaPanel.parseContent();
@@ -1179,14 +1180,16 @@ function createApp() {
     detailMessagesPanel.childOffset = 0;
   }
 
-  function setDetailContent(metaContent, messagesContent, actionContent) {
+  function setDetailContent(metaContent, messagesContent, actionContent, detailKey = null) {
+    const detailChanged = detailKey !== currentDetailKey;
     currentMetaContent = metaContent;
     currentMessagesContent = messagesContent;
     currentActionContent = actionContent;
     detailMetaPanel.setContent(metaContent);
     detailActionPanel.setContent(actionContent);
     layoutDetailPanels();
-    detailMessagesPanel.setScroll(0);
+    if (detailChanged) detailMessagesPanel.setScroll(0);
+    currentDetailKey = detailKey;
   }
 
   screen.on('resize', () => {
@@ -1212,7 +1215,7 @@ function createApp() {
         + '\n {#a9b1d6-fg}coding from scratch.{/}';
       const actionContent = `${sep}\n {#9ece6a-fg}{bold}↵ Enter{/}{#9ece6a-fg} or {/}`
         + `{#9ece6a-fg}{bold}n{/}{#9ece6a-fg} to launch{/}\n`;
-      setDetailContent(metaContent, messagesContent, actionContent);
+      setDetailContent(metaContent, messagesContent, actionContent, 'new-session');
       return;
     }
 
@@ -1226,7 +1229,7 @@ function createApp() {
       setDetailContent('',
         `\n {#7dcfff-fg}{bold}${esc(session.customTitle || session.topic)}{/}\n\n`
         + ' {#565f89-fg}Search match indexed. Navigate to load its preview.{/}',
-        '',
+        '', session.sessionId,
       );
       return;
     }
@@ -1303,7 +1306,7 @@ function createApp() {
       + `\n {#9ece6a-fg}{bold}↵ Enter{/}{#9ece6a-fg} to resume this conversation{/}`
       + `\n {#565f89-fg}${CLI.name} --resume ${session.sessionId}{/}\n`;
 
-    setDetailContent(metaContent, messagesContent, actionContent);
+    setDetailContent(metaContent, messagesContent, actionContent, session.sessionId);
     if ((session.customTitle || session.topic) !== previousListLabel) refreshList();
   }
 
