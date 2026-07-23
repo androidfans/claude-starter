@@ -1105,21 +1105,94 @@ function createApp() {
   }
 
   // ─── Render Detail Panel ───────────────────────────────────────────────
-  function setDetailContent(metaContent, messagesContent, actionContent) {
-    const actionHeight = actionContent ? 4 : 0;
-    const requestedMetaHeight = metaContent ? metaContent.split('\n').length : 0;
-    const availableHeight = detailPanel.height || Math.max(1, (screen.height || 24) - 7);
-    const metaHeight = Math.min(requestedMetaHeight, Math.max(0, availableHeight - actionHeight - 1));
+  let currentMetaContent = '';
+  let currentMessagesContent = '';
+  let currentActionContent = '';
+  let detailUsesUnifiedScroll = false;
+  let unifiedMetaHeight = 0;
 
-    detailMetaPanel.height = metaHeight;
-    detailMessagesPanel.top = metaHeight;
-    detailMessagesPanel.bottom = actionHeight;
-    detailActionPanel.height = actionHeight;
+  function layoutDetailPanels() {
+    detailMetaPanel.parseContent();
+    detailActionPanel.parseContent();
+
+    const requestedMetaHeight = currentMetaContent ? detailMetaPanel.getScreenLines().length : 0;
+    const requestedActionHeight = currentActionContent ? detailActionPanel.getScreenLines().length : 0;
+    const previousMessagesContent = detailMessagesPanel.content;
+    const previousMessageBase = detailMessagesPanel.childBase || 0;
+    const previousMessageOffset = detailMessagesPanel.childOffset || 0;
+    detailMessagesPanel.setContent(currentMetaContent);
+    const requestedUnifiedMetaHeight = currentMetaContent
+      ? detailMessagesPanel.getScreenLines().length
+      : 0;
+    detailMessagesPanel.setContent(previousMessagesContent);
+    detailMessagesPanel.childBase = previousMessageBase;
+    detailMessagesPanel.childOffset = previousMessageOffset;
+    const availableHeight = detailPanel.height || Math.max(1, (screen.height || 24) - 7);
+    const useUnifiedScroll = requestedMetaHeight + requestedActionHeight + 1 > availableHeight;
+    const messagesContent = useUnifiedScroll
+      ? [currentMetaContent, currentMessagesContent, currentActionContent].filter(Boolean).join('\n')
+      : currentMessagesContent;
+
+    const messagesChanged = detailMessagesPanel.content !== messagesContent;
+    let nextMessageBase = previousMessageBase;
+    if (messagesChanged) {
+      detailMessagesPanel.setContent(messagesContent);
+    }
+
+    if (useUnifiedScroll !== detailUsesUnifiedScroll) {
+      nextMessageBase += useUnifiedScroll ? requestedUnifiedMetaHeight : -unifiedMetaHeight;
+    } else if (useUnifiedScroll) {
+      // Unified mode is only a cramped-terminal fallback. Preserve the message
+      // prefix, but accept recoverable viewport shifts instead of tracking
+      // separate metadata/message/action anchors across terminal resizes.
+      nextMessageBase += requestedUnifiedMetaHeight - unifiedMetaHeight;
+    } else if (messagesChanged) {
+      nextMessageBase = 0;
+    }
+
+    detailMessagesPanel.childBase = nextMessageBase;
+    detailMessagesPanel.childOffset = 0;
+    detailUsesUnifiedScroll = useUnifiedScroll;
+    unifiedMetaHeight = useUnifiedScroll ? requestedUnifiedMetaHeight : 0;
+
+    if (useUnifiedScroll) {
+      detailMetaPanel.height = 0;
+      detailMessagesPanel.top = 0;
+      detailMessagesPanel.bottom = 0;
+      detailActionPanel.height = 0;
+    } else {
+      detailMetaPanel.height = requestedMetaHeight;
+      detailMessagesPanel.top = requestedMetaHeight;
+      detailMessagesPanel.bottom = requestedActionHeight;
+      detailActionPanel.height = requestedActionHeight;
+    }
+
+    // childBase is the actual rendered viewport. getScroll()/setScroll() also
+    // include childOffset and are not idempotent when alwaysScroll is enabled.
+    detailMessagesPanel.parseContent();
+    const visibleMessages = useUnifiedScroll
+      ? availableHeight
+      : availableHeight - requestedMetaHeight - requestedActionHeight;
+    const maxMessageBase = Math.max(0, detailMessagesPanel.getScreenLines().length - visibleMessages);
+    detailMessagesPanel.childBase = Math.max(0,
+      Math.min(detailMessagesPanel.childBase || 0, maxMessageBase));
+    detailMessagesPanel.childOffset = 0;
+  }
+
+  function setDetailContent(metaContent, messagesContent, actionContent) {
+    currentMetaContent = metaContent;
+    currentMessagesContent = messagesContent;
+    currentActionContent = actionContent;
     detailMetaPanel.setContent(metaContent);
-    detailMessagesPanel.setContent(messagesContent);
     detailActionPanel.setContent(actionContent);
+    layoutDetailPanels();
     detailMessagesPanel.setScroll(0);
   }
+
+  screen.on('resize', () => {
+    layoutDetailPanels();
+    screen.render();
+  });
 
   function renderDetail(options = {}) {
     const sep = ` {#414868-fg}${'─'.repeat(44)}{/}`;
