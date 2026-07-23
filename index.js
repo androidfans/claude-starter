@@ -1224,7 +1224,9 @@ function createApp() {
         const clean = esc(text.replace(/\n/g, ' ').trim());
         const trunc = clean.length > 80 ? clean.substring(0, 80) + '…' : clean;
         if (role === 'user') {
-          messagesContent += `\n {#7aa2f7-fg}{bold}You >{/} ${trunc}`;
+          // Preserve the original visual grouping: each user turn starts after
+          // a blank line, while Claude's response stays attached to that turn.
+          messagesContent += `${messagesContent ? '\n' : ''}\n {#7aa2f7-fg}{bold}You >{/} ${trunc}`;
         } else {
           messagesContent += `\n {#9ece6a-fg}Claude >{/} {#565f89-fg}${trunc}{/}`;
         }

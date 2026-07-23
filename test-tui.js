@@ -388,6 +388,13 @@ describe('TUI — Initial State', () => {
     assert.match(detailText(), /extra prompt 20/);
   });
 
+  it('keeps a blank line between conversation turns', () => {
+    assert.match(
+      W.detailMessages._content,
+      /I fixed the login bug\{\/\}\n\n .*You >\{\/\} Now add unit tests/,
+    );
+  });
+
   it('scrolls only the middle conversation panel', () => {
     const metaScroll = W.detailMeta._scrollPos;
     const messageScroll = W.detailMessages._scrollPos;
