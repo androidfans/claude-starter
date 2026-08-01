@@ -707,7 +707,9 @@ describe('TUI — Search Mode (/)', () => {
   });
 
   it('Esc clears search and exits search mode', () => {
+    const activationsBefore = inputSourceActivationCount;
     pressEscape();
+    assert.equal(inputSourceActivationCount, activationsBefore + 1);
     // Should be back to all sessions
     assert.equal(listItems().length, 6, 'Should show all 6 items after clearing search');
     assert.ok(!headerText().includes('▌'), 'Search cursor should be gone');
@@ -722,7 +724,9 @@ describe('TUI — Search Mode (/)', () => {
     typeChar('h');
 
     // Confirm search
+    const activationsBefore = inputSourceActivationCount;
     pressEnter();
+    assert.equal(inputSourceActivationCount, activationsBefore + 1);
 
     // Should still be filtered but search mode exited
     assert.ok(!headerText().includes('▌'), 'Search cursor should be gone after Enter');
