@@ -929,12 +929,12 @@ describe('TUI — Key guards (keys blocked during popups/search/rename)', () => 
     pressEscape();
   });
 
-  it('r is blocked during search mode', () => {
+  it('comma is blocked during search mode', () => {
     enterSearch();
-    typeChar('r');
+    typeChar(',');
 
-    // r should not open rename popup
-    assert.ok(headerText().includes('r'), 'r should be search character');
+    // Comma should not open rename popup
+    assert.ok(headerText().includes(','), 'comma should be a search character');
 
     pressEscape();
   });
@@ -1008,15 +1008,15 @@ describe('TUI — x/delete key (delete session)', () => {
   });
 });
 
-describe('TUI — r key (rename)', () => {
+describe('TUI — comma key (rename)', () => {
   before(() => {
     fireScreenKey('home');
     pressDown();  // Select first session
   });
 
-  it('r on a session opens rename popup', () => {
+  it('comma on a session opens rename popup', () => {
     const popupsBefore = allPopups.length;
-    pressKey('r', 'r');
+    pressKey(',', ',');
     assert.ok(allPopups.length > popupsBefore, 'Should create rename popup');
   });
 
@@ -1050,10 +1050,10 @@ describe('TUI — r key (rename)', () => {
       'Footer should return to normal after rename cancel');
   });
 
-  it('r on New Session does nothing', () => {
+  it('comma on New Session does nothing', () => {
     fireScreenKey('home');
     const popupsBefore = allPopups.length;
-    pressKey('r', 'r');
+    pressKey(',', ',');
     assert.equal(allPopups.length, popupsBefore, 'Should not create popup for New Session');
   });
 });
@@ -1369,7 +1369,7 @@ describe('TUI — Combined workflow scenarios', () => {
     const posBefore = listSelected();
 
     // Start rename then cancel
-    pressKey('r', 'r');
+    pressKey(',', ',');
     typeChar('X');
     fireKeypress('', 'escape');
 

@@ -1085,7 +1085,7 @@ function createApp({ activateInputSource = createInputSourceActivator() } = {}) 
       '{#7dcfff-fg}{bold}p{/} {#7dcfff-fg}Project{/}',
       '{#73daca-fg}{bold}s{/} {#73daca-fg}Sort{/}',
       '{#565f89-fg}{bold}c{/} {#565f89-fg}Copy ID{/}',
-      '{#ff9e64-fg}{bold}r{/} {#ff9e64-fg}Rename{/}',
+      '{#ff9e64-fg}{bold},{/} {#ff9e64-fg}Rename{/}',
       '{#f7768e-fg}{bold}x{/} {#f7768e-fg}Delete{/}',
       '{#565f89-fg}{bold}q{/} {#565f89-fg}Quit{/}',
     ];
@@ -2099,7 +2099,7 @@ function createApp({ activateInputSource = createInputSourceActivator() } = {}) 
     }, 50);
   }
 
-  screen.key(['r'], () => {
+  screen.key([','], () => {
     if (isSearchMode || popupOpen) return;
     if (selectedIndex < 0 || selectedIndex >= filteredSessions.length) return;
     showRenameInput(filteredSessions[selectedIndex]);

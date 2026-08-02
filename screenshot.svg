@@ -159,7 +159,7 @@
   <text x="472" y="507" class="border">│</text>
   <text x="484" y="507" class="teal bold">s</text><text x="496" y="507" class="teal"> Sort</text>
   <text x="535" y="507" class="border">│</text>
-  <text x="547" y="507" class="peach bold">r</text><text x="559" y="507" class="peach"> Rename</text>
+  <text x="547" y="507" class="peach bold">,</text><text x="559" y="507" class="peach"> Rename</text>
   <text x="622" y="507" class="border">│</text>
   <text x="634" y="507" class="red bold">x</text><text x="646" y="507" class="red"> Delete</text>
   <text x="705" y="507" class="border">│</text>

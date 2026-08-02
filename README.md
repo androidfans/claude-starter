@@ -83,7 +83,7 @@ The TUI opens immediately and builds the conversation index in the background. W
 | 🔀 | **Sort Modes** | Sort by time, size, messages, or project |
 | 📎 | **Copy ID** | Press `c` to copy session ID |
 | 🔒 | **Permission Modes** | Press `m` to configure, `d` for quick danger-mode resume |
-| ✏️ | **Rename Sessions** | Press `r` to rename, supports CJK input |
+| ✏️ | **Rename Sessions** | Press `,` to rename, supports CJK input |
 | 🗑️ | **Delete Sessions** | Press `x` to remove unwanted sessions |
 | ⌨️ | **Vim Keybindings** | `j`/`k` navigate, `g`/`G` jump to top/bottom |
 | 🧠 | **Smart CLI** | Auto-detects `mai-claude` vs `claude` |
@@ -130,7 +130,7 @@ claude-starter --help       # Show help
 | `n` | New session |
 | `d` | Resume with bypassPermissions (danger mode) |
 | `m` | Permission mode picker |
-| `r` | Rename session |
+| `,` | Rename session |
 | `/` | Search |
 | `Backspace` | Edit search, auto-exit when empty |
 | `Esc` | Clear filter |
